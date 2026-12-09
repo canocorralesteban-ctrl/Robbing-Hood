@@ -1,6 +1,5 @@
 #include "funciones.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,7 +25,6 @@ static uint32_t t_linea = 0;
 static int pos_filtrada = SETPOINT;
 static float last_prop = 0;
 static float derivada_filtrada = 0;
-static int vel_base = VEL_CURVA;
 
 bool turbina_encendida = false;
 static uint32_t t_turbina = 0;
@@ -47,25 +45,16 @@ uint32_t millis(void)
 
 int limitar(int valor, int minimo, int maximo)
 {
-    if (valor < minimo)
-        return minimo;
-    if (valor > maximo)
-        return maximo;
+    if (valor < minimo) return minimo;
+    if (valor > maximo) return maximo;
     return valor;
 }
 
 float limitar_f(float valor, float minimo, float maximo)
 {
-    if (valor < minimo)
-        return minimo;
-    if (valor > maximo)
-        return maximo;
+    if (valor < minimo) return minimo;
+    if (valor > maximo) return maximo;
     return valor;
-}
-
-static int escalar(float x, float de_min, float de_max, int a_min, int a_max)
-{
-    return a_min + (x - de_min) * (a_max - a_min) / (de_max - de_min);
 }
 
 static void salida(int pin)
@@ -114,24 +103,18 @@ static void poner_pwm(ledc_channel_t canal, int vel)
     ledc_update_duty(LEDC_LOW_SPEED_MODE, canal);
 }
 
-static void hardware_motores(int izq, int der)
-{
-    gpio_set_level(PIN_DIR_IZQ, izq >= 0);
-    poner_pwm(LEDC_CHANNEL_0, abs(izq));
-
-    gpio_set_level(PIN_DIR_DER, der >= 0);
-    poner_pwm(LEDC_CHANNEL_1, abs(der));
-}
-
 void moverRobot(int vel_izq, int vel_der)
 {
-    hardware_motores(vel_izq, -vel_der);
+    gpio_set_level(PIN_DIR_IZQ, vel_izq >= 0);
+    poner_pwm(LEDC_CHANNEL_0, abs(vel_izq));
+
+    gpio_set_level(PIN_DIR_DER, vel_der >= 0);
+    poner_pwm(LEDC_CHANNEL_1, abs(vel_der));
 }
 
 void detenerMotores(void)
 {
     moverRobot(0, 0);
-    vel_base = VEL_CURVA;
     last_prop = 0;
     derivada_filtrada = 0;
     t_go = millis();
@@ -271,7 +254,6 @@ void lecturaLinea(void)
 
     t_linea = millis();
     linea_perdida = false;
-    if (suma > MAX_ACTIVOS) return;
 
     pos_filtrada = FILTRO_POS * (sumap / suma) + (1 - FILTRO_POS) * pos_filtrada;
 }
@@ -285,53 +267,17 @@ void recuperarLinea(void)
     moverRobot(VEL_RECUPERACION, -VEL_RECUPERACION);
 }
 
-static int calcularBaseDinamica(float error_abs)
-{
-    error_abs = limitar_f(error_abs, 0, ERROR_CURVA);
-    int base = escalar(error_abs, 0, ERROR_CURVA, VEL_RECTA, VEL_CURVA);
-
-    float deriv_abs = fabsf(derivada_filtrada);
-    if (deriv_abs > 8) {
-        float factor_error = limitar_f(error_abs / 300, 0, 1);
-        int freno_extra = escalar(deriv_abs, 8, 70, 0, 70) * factor_error;
-        if (deriv_abs > 15) freno_extra += escalar(deriv_abs, 15, 100, 0, 40);
-        base -= limitar(freno_extra, 0, 90);
-    }
-
-    return limitar(base, VEL_CURVA, VEL_RECTA);
-}
-
-static void actualizarRampa(float error_abs)
-{
-    int rampa_bajada = RAMPA_BAJADA;
-    if (error_abs > 100) rampa_bajada = RAMPA_BAJADA_MEDIA;
-    if (error_abs > 200) rampa_bajada = RAMPA_BAJADA_FUERTE;
-
-    int objetivo = calcularBaseDinamica(error_abs);
-    vel_base += limitar(objetivo - vel_base, -rampa_bajada, RAMPA_SUBIDA);
-}
-
 void controlPID(void)
 {
-    float proporcional = pos_filtrada - SETPOINT;
-    float error_abs = fabsf(proporcional);
+    float error = pos_filtrada - SETPOINT;
 
-    if (error_abs < ZONA_MUERTA) {
-        actualizarRampa(error_abs);
-        moverRobot(vel_base, vel_base);
-        last_prop = proporcional;
-        return;
-    }
+    derivada_filtrada += FILTRO_D * ((error - last_prop) - derivada_filtrada);
+    last_prop = error;
 
-    derivada_filtrada += FILTRO_D * ((proporcional - last_prop) - derivada_filtrada);
-    float derivativo = limitar_f(derivada_filtrada, -DERIVADA_MAX, DERIVADA_MAX);
-    int diferencial = limitar(KP * proporcional + KD * derivativo, -SALIDA_MAX, SALIDA_MAX);
-    last_prop = proporcional;
+    int diferencial = limitar(KP * error + KD * derivada_filtrada, -SALIDA_MAX, SALIDA_MAX);
 
-    actualizarRampa(error_abs);
-
-    int vel_izq = vel_base - diferencial;
-    int vel_der = vel_base + diferencial;
+    int vel_izq = VEL_BASE - diferencial;
+    int vel_der = VEL_BASE + diferencial;
 
     int mayor = vel_izq;
     if (vel_der > mayor) mayor = vel_der;
@@ -340,28 +286,7 @@ void controlPID(void)
         vel_der -= mayor - VEL_PWM_MAX;
     }
 
-    if (millis() - t_go < T_BLOQUEO_REVERSA_MS) {
-        if (vel_izq < 0) vel_izq = 0;
-        if (vel_der < 0) vel_der = 0;
-    }
-
     moverRobot(vel_izq, vel_der);
-}
-
-void probar_sensores(void)
-{
-    while (1) {
-        int raw[16];
-        for (int i = 0; i < 16; i++)
-            raw[i] = leer_canal(i);
-        for (int i = 0; i < 16; i++)
-            printf("%5d", raw[i]);
-        printf("  |  ");
-        for (int i = 0; i < 16; i++)
-            printf("%d", raw[i] > umbral[i]);
-        printf("\n");
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
 }
 
 static bool al_recibir_ir(rmt_channel_handle_t canal, const rmt_rx_done_event_data_t *datos, void *contexto)
